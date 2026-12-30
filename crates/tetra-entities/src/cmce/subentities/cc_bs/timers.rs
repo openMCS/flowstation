@@ -525,8 +525,9 @@ impl CcBsSubentity {
     /// [`NETWORK_MEDIA_INACTIVITY_TS`]. Only network-origin calls with a speaker still nominally
     /// transmitting are eligible: once GROUP_IDLE arrives the call drops to hang-time
     /// (`tx_active == false`) and the hang-time timer owns its teardown, and local calls never
-    /// refresh `last_activity_at` so they are excluded by the origin filter (their stuck-floor
-    /// case is covered by UMAC's UL-inactivity timer).
+    /// refresh `last_activity_at` so they are excluded by the origin filter. The same goes for a
+    /// local MS holding the floor in a network-origin call: no backhaul media is expected while it
+    /// talks. A stuck local floor is covered by UMAC's UL-inactivity timer in both cases.
     pub(super) fn check_network_media_inactivity(&mut self, queue: &mut MessageQueue) {
         let stale: Vec<(u16, CallOrigin, u32)> = self
             .active_calls
@@ -534,6 +535,7 @@ impl CcBsSubentity {
             .filter(|(_, call)| {
                 matches!(call.origin, CallOrigin::Network { .. })
                     && call.tx_active
+                    && !call.speaker_is_local
                     && call.last_activity_at.age(self.dltime) > NETWORK_MEDIA_INACTIVITY_TS
             })
             .map(|(&call_id, call)| (call_id, call.origin.clone(), call.dest_gssi))

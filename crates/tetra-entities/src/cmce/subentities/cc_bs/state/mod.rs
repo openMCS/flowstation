@@ -157,6 +157,8 @@ pub(super) struct ActiveCall {
     pub(super) usage: u8,
     /// True if someone is currently transmitting
     pub(super) tx_active: bool,
+    /// True if the current (or last) speaker is an MS on this cell rather than a network party.
+    pub(super) speaker_is_local: bool,
     /// Energy-economy group-announce batching: set once every affiliated EE member has had a
     /// downlink wake frame covered by an announce re-send (or the bounded window elapsed).
     pub(super) ee_announce_done: bool,
@@ -199,6 +201,7 @@ impl ActiveCall {
             ts,
             usage,
             tx_active: true,
+            speaker_is_local: true,
             ee_announce_done: false,
             ee_announce_covered: std::collections::HashSet::new(),
             formal_state: CcFormalState::Idle
@@ -234,6 +237,7 @@ impl ActiveCall {
             ts,
             usage,
             tx_active: true,
+            speaker_is_local: false,
             ee_announce_done: false,
             ee_announce_covered: std::collections::HashSet::new(),
             formal_state: CcFormalState::Idle
@@ -292,8 +296,10 @@ impl ActiveCall {
         self.hangtime_start = Some(now);
     }
 
+    /// `speaker_addr` is the local MS taking the floor, or None for a network speaker.
     pub(super) fn grant_floor(&mut self, source_issi: u32, speaker_addr: Option<TetraAddress>) {
         self.source_issi = source_issi;
+        self.speaker_is_local = speaker_addr.is_some();
         self.tx_active = true;
         self.hangtime_start = None;
         self.queued_tx_demand = None;
