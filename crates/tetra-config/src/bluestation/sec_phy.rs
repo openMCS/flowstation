@@ -12,6 +12,8 @@ pub enum PhyBackend {
     Undefined,
     None,
     SoapySdr,
+    /// No RF: exchange burst bits with virtual mobiles over UDP (testing only)
+    Virtual,
 }
 
 /// PHY layer I/O configuration
@@ -27,6 +29,9 @@ pub struct CfgPhyIo {
 
     /// For Soapysdr backend: SoapySDR configuration
     pub soapysdr: Option<CfgSoapySdr>,
+
+    /// For Virtual backend: UDP address to listen on. Unauthenticated, so keep it on loopback.
+    pub virtual_bind: String,
 }
 
 #[derive(Deserialize)]
@@ -40,8 +45,15 @@ pub struct PhyIoDto {
 
     pub soapysdr: Option<SoapySdrDto>,
 
+    #[serde(default = "default_virtual_bind")]
+    pub virtual_bind: String,
+
     #[serde(flatten)]
     pub extra: HashMap<String, Value>,
+}
+
+pub fn default_virtual_bind() -> String {
+    "127.0.0.1:4700".to_string()
 }
 
 pub fn phy_dto_to_cfg(src: PhyIoDto) -> CfgPhyIo {
@@ -102,5 +114,6 @@ pub fn phy_dto_to_cfg(src: PhyIoDto) -> CfgPhyIo {
         ul_input_file: src.ul_input_file,
         dl_input_file: src.dl_input_file,
         soapysdr,
+        virtual_bind: src.virtual_bind,
     }
 }

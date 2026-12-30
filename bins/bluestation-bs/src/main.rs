@@ -33,7 +33,10 @@ use tetra_entities::{
     lmac::lmac_bs::LmacBs,
     mle::mle_bs::MleBs,
     mm::mm_bs::MmBs,
-    phy::{components::soapy_dev::RxTxDevSoapySdr, phy_bs::PhyBs},
+    phy::{
+        components::{soapy_dev::RxTxDevSoapySdr, virtual_dev::RxTxDevVirtual},
+        phy_bs::PhyBs,
+    },
     sndcp::sndcp_bs::Sndcp,
     umac::umac_bs::UmacBs,
 };
@@ -189,6 +192,12 @@ fn build_bs_stack(
             let rxdev = RxTxDevSoapySdr::with_telemetry(cfg, tsink.clone());
             let phy = PhyBs::new(cfg.clone(), rxdev);
             router.register_entity(Box::new(phy));
+        }
+        PhyBackend::Virtual => {
+            let bind = cfg.config().phy_io.virtual_bind.clone();
+            let dev = RxTxDevVirtual::bind(&bind).unwrap_or_else(|e| panic!("Cannot open virtual PHY on {bind}: {e}"));
+            eprintln!(" -> Virtual PHY on udp://{bind} (no RF; anyone who can reach this port can transmit)");
+            router.register_entity(Box::new(PhyBs::new(cfg.clone(), dev)));
         }
         _ => {
             panic!("Unsupported PhyIo type: {:?}", cfg.config().phy_io.backend);

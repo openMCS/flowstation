@@ -8,6 +8,7 @@ members = [
     "crates/tetra-config",
     "crates/tetra-pdus",
     "crates/tetra-entities",
+    "crates/tetra-virtual-ms",
     
     # Binaries
     "bins/bluestation-bs",

@@ -46,6 +46,7 @@ pub fn default_phy_io() -> CfgPhyIo {
         ul_input_file: None,
         dl_input_file: None,
         soapysdr: None,
+        virtual_bind: "127.0.0.1:0".to_string(),
     }
 }
 

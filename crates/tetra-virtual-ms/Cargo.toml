@@ -1,0 +1,31 @@
+[package]
+name = "tetra-virtual-ms"
+version.workspace = true
+edition.workspace = true
+description = "Software TETRA mobile for testing FlowStation without RF hardware"
+
+[features]
+# Real speech via the native libtetra-codec (same library as the asterisk feature).
+default = []
+codec = []
+
+[[bin]]
+name = "virtual-ms"
+path = "src/main.rs"
+required-features = ["codec"]
+
+[dependencies]
+tetra-core = { workspace = true }
+tetra-saps = { workspace = true }
+tetra-pdus = { workspace = true }
+tetra-entities = { workspace = true }
+clap = { workspace = true }
+rand = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tetra-config = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true

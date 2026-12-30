@@ -154,6 +154,11 @@ impl StackConfig {
                 };
             }
             PhyBackend::None => {} // For testing
+            PhyBackend::Virtual => {
+                if self.cell.secondary_carrier.is_some() {
+                    return Err("phy_io backend Virtual supports a single carrier only");
+                }
+            }
             PhyBackend::Undefined => {
                 return Err("phy_io backend must be defined");
             }
