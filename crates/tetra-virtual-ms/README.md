@@ -6,12 +6,12 @@ unmodified; modulation, RF and the SDR driver are not exercised.
 
 ## Run
 
-From the root of the outer repository (needs cmake, a C compiler, ffmpeg and alsa-utils):
+With the openMCS tetra repository next to this one, from the root of this one (needs cmake, a C compiler, ffmpeg and
+alsa-utils):
 
 ```bash
-scripts/setup-deps.sh            # once: SoapySDR and the speech codec into ./deps, no root
-source deps/env.sh               # in every terminal
-cd flowstation
+../tetra/scripts/setup-deps.sh   # once: SoapySDR and the speech codec into ../tetra/deps, no root
+source ../tetra/deps/env.sh      # in every terminal
 cargo build -p bluestation-bs -p tetra-virtual-ms --features tetra-virtual-ms/codec
 
 target/debug/bluestation-bs example_config/virtual.toml     # terminal 1
