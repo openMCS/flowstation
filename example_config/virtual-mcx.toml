@@ -1,5 +1,5 @@
 # virtual.toml connected to an openMCX interworking function (IWF), for calls between TETRA terminals and MCX clients.
-# See docs/tutorial-tetra-to-android.md of the repository this directory is in.
+# See docs/tutorial-tetra-to-android.md of the openMCS tetra repository.
 config_version = "0.6"
 stack_mode = "Bs"
 
