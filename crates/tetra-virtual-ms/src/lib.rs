@@ -4,7 +4,7 @@
 //! burst, if any, to send in the uplink slot of the same number. Channel coding and PDU codecs are
 //! shared with the BS crates; everything stateful (sync, random access, calls, floor) is here.
 //!
-//! Not modelled: encryption, individual calls, SDS, cell reselection, energy economy.
+//! Not modelled: encryption, calls to telephone numbers, SDS, cell reselection, energy economy.
 
 #[cfg(feature = "codec")]
 pub mod codec;
@@ -24,8 +24,9 @@ use tetra_pdus::cmce::enums::party_type_identifier::PartyTypeIdentifier;
 use tetra_pdus::cmce::enums::transmission_grant::TransmissionGrant;
 use tetra_pdus::cmce::fields::basic_service_information::BasicServiceInformation;
 use tetra_pdus::cmce::pdus::{
-    d_connect::DConnect, d_setup::DSetup, d_tx_granted::DTxGranted, u_disconnect::UDisconnect, u_setup::USetup, u_tx_ceased::UTxCeased,
-    u_tx_demand::UTxDemand,
+    d_call_proceeding::DCallProceeding, d_connect::DConnect, d_connect_acknowledge::DConnectAcknowledge, d_release::DRelease,
+    d_setup::DSetup, d_tx_granted::DTxGranted, u_alert::UAlert, u_connect::UConnect, u_disconnect::UDisconnect, u_setup::USetup,
+    u_tx_ceased::UTxCeased, u_tx_demand::UTxDemand,
 };
 use tetra_pdus::mle::pdus::d_mle_sync::DMleSync;
 use tetra_pdus::mm::enums::location_update_type::LocationUpdateType;
@@ -113,6 +114,30 @@ enum Acc {
     WaitGrant { deadline: i32, rest: Vec<u8> },
 }
 
+/// How far a one-to-one call has come.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum CallState {
+    /// Dialled; the other party's telephone does not ring yet.
+    Calling,
+    /// The other party's telephone rings.
+    RingingThere,
+    /// This mobile rings: [`Ms::answer`] or [`Ms::hangup`].
+    RingingHere,
+    /// Answered; the network connects the call.
+    Answered,
+    Connected,
+}
+
+/// A one-to-one call (EN 300 392-2 clause 14.5.1).
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct Individual {
+    /// The other party; 0 when the network does not tell who calls.
+    pub peer: u32,
+    pub duplex: bool,
+    hook: bool,
+    pub state: CallState,
+}
+
 /// State of one mobile.
 pub struct Ms {
     name: String,
@@ -125,8 +150,14 @@ pub struct Ms {
     pub registered: bool,
     attach_sent: bool,
     pub call_id: Option<u16>,
+    /// The one-to-one call, if the call is one.
+    pub individual: Option<Individual>,
+    /// Why the last call ended.
+    pub release_cause: Option<DisconnectCause>,
     pub floor: bool,
+    ptt: bool,
     release_after_speech: bool,
+    ceased: bool,           // U-TX CEASED sent, the floor not yet taken back
     txq: VecDeque<Vec<u8>>, // LLC PDUs awaiting uplink
     acc: Acc,
     plan: BTreeMap<i32, UlBurst>,
@@ -153,8 +184,12 @@ impl Ms {
             registered: false,
             attach_sent: false,
             call_id: None,
+            individual: None,
+            release_cause: None,
             floor: false,
+            ptt: false,
             release_after_speech: false,
+            ceased: false,
             txq: VecDeque::new(),
             acc: Acc::Idle,
             plan: BTreeMap::new(),
@@ -214,10 +249,16 @@ impl Ms {
         self.send_l3(1, |b| d.to_bitbuf(b).unwrap());
         self.note(format!("-> U-LOCATION UPDATE DEMAND (ITSI attach + group {})", self.gssi));
     }
-    /// Press PTT: start a group call, or ask for the floor in the current one.
+    /// The call is one-to-one with both parties talking at once.
+    fn duplex_up(&self) -> bool {
+        self.individual.is_some_and(|c| c.duplex && c.state == CallState::Connected)
+    }
+    /// Press PTT: start a group call, or ask for the floor in the current call.
     pub fn ptt_press(&mut self) {
         self.release_after_speech = false;
-        if self.floor {
+        self.ptt = true;
+        // The floor comes with a one-to-one call's connection; a duplex call has none.
+        if (self.floor && !self.ceased) || self.individual.is_some_and(|c| c.duplex || c.state != CallState::Connected) {
             return;
         }
         if self.call_id.is_some() {
@@ -228,6 +269,7 @@ impl Ms {
     }
     /// Release PTT: give up the floor once queued speech has been sent.
     pub fn ptt_release(&mut self) {
+        self.ptt = false;
         self.release_after_speech = true;
     }
     /// Burst to send in the uplink slot with the same number as the last downlink slot.
@@ -243,14 +285,57 @@ impl Ms {
 
     /// Press PTT with no call up: start a group call.
     fn ptt_new_call(&mut self) {
+        self.setup(self.gssi, CommunicationType::P2Mp, false, false);
+        self.note(format!("-> U-SETUP (PTT, group {})", self.gssi));
+    }
+    /// Call one other subscriber; the call is simplex (PTT) or duplex. Nothing happens during another call.
+    pub fn dial(&mut self, issi: u32, duplex: bool) {
+        if self.call_id.is_some() || self.individual.is_some() || self.chan.is_some() {
+            self.note("cannot dial during a call");
+            return;
+        }
+        self.release_cause = None;
+        self.individual = Some(Individual {
+            peer: issi,
+            duplex,
+            hook: true,
+            state: CallState::Calling,
+        });
+        self.setup(issi, CommunicationType::P2p, true, duplex);
+        self.note(format!(
+            "-> U-SETUP (call to {issi}, {})",
+            if duplex { "duplex" } else { "simplex" }
+        ));
+    }
+    /// Answer the call this mobile rings for.
+    pub fn answer(&mut self) {
+        let (Some(call_identifier), Some(call)) = (self.call_id, &mut self.individual) else {
+            return;
+        };
+        if call.state != CallState::RingingHere {
+            return;
+        }
+        call.state = CallState::Answered;
+        let u = UConnect {
+            call_identifier,
+            hook_method_selection: call.hook,
+            simplex_duplex_selection: call.duplex,
+            basic_service_information: None,
+            facility: None,
+            proprietary: None,
+        };
+        self.send_l3(2, |b| u.to_bitbuf(b).unwrap());
+        self.note("-> U-CONNECT (answered)");
+    }
+    fn setup(&mut self, called: u32, communication_type: CommunicationType, hook: bool, duplex: bool) {
         let u = USetup {
             area_selection: 0,
-            hook_method_selection: false,
-            simplex_duplex_selection: false,
+            hook_method_selection: hook,
+            simplex_duplex_selection: duplex,
             basic_service_information: BasicServiceInformation {
                 circuit_mode_type: CircuitModeType::TchS,
                 encryption_flag: false,
-                communication_type: CommunicationType::P2Mp,
+                communication_type,
                 slots_per_frame: None,
                 speech_service: Some(0),
             },
@@ -258,7 +343,7 @@ impl Ms {
             call_priority: 0,
             clir_control: 0,
             called_party_type_identifier: PartyTypeIdentifier::Ssi,
-            called_party_ssi: Some(self.gssi as u64),
+            called_party_ssi: Some(called as u64),
             called_party_short_number_address: None,
             called_party_extension: None,
             external_subscriber_number: None,
@@ -267,7 +352,6 @@ impl Ms {
             proprietary: None,
         };
         self.send_l3(2, |b| u.to_bitbuf(b).unwrap());
-        self.note(format!("-> U-SETUP (PTT, group {})", self.gssi));
     }
     /// Press PTT inside an existing call.
     fn ptt_demand(&mut self) {
@@ -283,10 +367,16 @@ impl Ms {
         self.send_l3(2, |b| u.to_bitbuf(b).unwrap());
         self.note("-> U-TX DEMAND (PTT)");
     }
+    /// Hang up, or refuse the call this mobile rings for. Nothing happens before the network has named the call.
     pub fn hangup(&mut self) {
+        let Some(call_identifier) = self.call_id else { return };
         let u = UDisconnect {
-            call_identifier: self.call_id.expect("in call"),
-            disconnect_cause: DisconnectCause::UserRequestedDisconnection,
+            call_identifier,
+            disconnect_cause: if self.individual.is_some_and(|c| c.state == CallState::RingingHere) {
+                DisconnectCause::CallRejectedByTheCalledParty
+            } else {
+                DisconnectCause::UserRequestedDisconnection
+            },
             facility: None,
             proprietary: None,
         };
@@ -348,8 +438,7 @@ impl Ms {
             if self.chan.is_some() && matches!(aach.as_ref().map(|a| a.dl_usage), Some(DlUse::Unallocated)) {
                 // Assigned channel is gone: call over, back to the control channel.
                 self.note("channel deallocated, back to MCCH");
-                (self.chan, self.call_id, self.floor, self.acc) = (None, None, false, Acc::Idle);
-                self.txq.clear();
+                self.call_over();
                 return;
             }
             if is_sync {
@@ -360,7 +449,7 @@ impl Ms {
             } else if train == SEQ_NORM1_AS_ARR {
                 let both = [b1, b2].concat();
                 if traffic {
-                    if !self.floor {
+                    if !self.floor || self.duplex_up() {
                         let (s, ok) = ec::decode_tp(LogicalChannel::TchS, BitBuffer::from_bitarr(&both), sc);
                         let s: Speech = bits_of(s.unwrap()).try_into().unwrap();
                         if !ok {
@@ -475,7 +564,10 @@ impl Ms {
             }
             if v.len() >= hdr + 3 {
                 let pd = v[hdr] << 2 | v[hdr + 1] << 1 | v[hdr + 2];
-                self.rx_l3(pd, &v[hdr + 3..]);
+                if self.announces_own_call(ssi, pd, &v[hdr + 3..]) {
+                    return;
+                }
+                self.rx_l3(ssi, pd, &v[hdr + 3..]);
             }
         }
         if let Some(ca) = ca {
@@ -487,7 +579,60 @@ impl Ms {
         }
     }
 
-    fn rx_l3(&mut self, pd: u8, sdu: &[u8]) {
+    /// The group's D-SETUP of the call this mobile is setting up. The base station may send it before the caller's
+    /// D-CONNECT, which follows on the control channel: going to the assigned channel now would miss it, and the floor.
+    fn announces_own_call(&self, ssi: u32, pd: u8, sdu: &[u8]) -> bool {
+        let mut bb = BitBuffer::from_bitarr(sdu);
+        pd == 2
+            && ssi == self.gssi
+            && self.call_id.is_none()
+            && matches!(bb.peek_bits(5).map(CmcePduTypeDl::try_from), Some(Ok(CmcePduTypeDl::DSetup)))
+            && DSetup::from_bitbuf(&mut bb).is_ok_and(|p| p.calling_party_address_ssi == Some(self.issi))
+    }
+    fn call_over(&mut self) {
+        (self.chan, self.call_id, self.individual) = (None, None, None);
+        (self.floor, self.ceased, self.acc) = (false, false, Acc::Idle);
+        self.txq.clear();
+    }
+    /// The network connected a one-to-one call, perhaps told twice (on the control and the traffic channel).
+    fn connected(&mut self, granted: bool) {
+        let Some(call) = &mut self.individual else { return };
+        if call.state == CallState::Connected {
+            return;
+        }
+        call.state = CallState::Connected;
+        self.floor = granted && !call.duplex;
+        // The floor comes unasked for: without PTT pressed it is given back at once.
+        self.release_after_speech = !self.ptt;
+    }
+    /// A call to this mobile: ring, or take it at once if the caller did not choose on/off hook signalling.
+    fn called(&mut self, p: &DSetup) {
+        let duplex = p.simplex_duplex_selection;
+        self.release_cause = None;
+        self.call_id = Some(p.call_identifier);
+        self.individual = Some(Individual {
+            peer: p.calling_party_address_ssi.unwrap_or(0),
+            duplex,
+            hook: p.hook_method_selection,
+            state: CallState::RingingHere,
+        });
+        if !p.hook_method_selection {
+            self.answer();
+            return;
+        }
+        let u = UAlert {
+            call_identifier: p.call_identifier,
+            reserved: true,
+            simplex_duplex_selection: duplex,
+            basic_service_information: None,
+            facility: None,
+            proprietary: None,
+        };
+        self.send_l3(2, |b| u.to_bitbuf(b).unwrap());
+        self.note("-> U-ALERT (ringing)");
+    }
+
+    fn rx_l3(&mut self, ssi: u32, pd: u8, sdu: &[u8]) {
         let mut bb = BitBuffer::from_bitarr(sdu);
         if pd == 1 {
             let Some(Ok(t)) = bb.peek_bits(4).map(MmPduTypeDl::try_from) else {
@@ -509,14 +654,50 @@ impl Ms {
                             "<- D-SETUP call {} from {:?}",
                             p.call_identifier, p.calling_party_address_ssi
                         ));
+                    } else if self.individual.is_some() {
+                        return; // told again
                     }
-                    self.call_id = Some(p.call_identifier);
+                    if ssi == self.issi {
+                        if self.call_id.is_none() && self.individual.is_none() {
+                            self.called(&p);
+                        }
+                    } else if self.individual.is_none() {
+                        self.call_id = Some(p.call_identifier);
+                    }
+                }
+                CmcePduTypeDl::DCallProceeding => {
+                    let Ok(p) = DCallProceeding::from_bitbuf(&mut bb) else { return };
+                    self.note(format!("<- D-CALL PROCEEDING call {}", p.call_identifier));
+                    if self.individual.is_some() {
+                        self.call_id = Some(p.call_identifier);
+                    }
+                }
+                CmcePduTypeDl::DAlert => {
+                    self.note("<- D-ALERT (ringing there)");
+                    if let Some(c) = &mut self.individual
+                        && c.state == CallState::Calling
+                    {
+                        c.state = CallState::RingingThere;
+                    }
                 }
                 CmcePduTypeDl::DConnect => {
                     let Ok(p) = DConnect::from_bitbuf(&mut bb) else { return };
                     self.note(format!("<- D-CONNECT call {} grant {:?}", p.call_identifier, p.transmission_grant));
                     self.call_id = Some(p.call_identifier);
-                    self.floor = p.transmission_grant == TransmissionGrant::Granted;
+                    let granted = p.transmission_grant == TransmissionGrant::Granted;
+                    if self.individual.is_some() {
+                        self.connected(granted);
+                    } else {
+                        (self.floor, self.ceased) = (granted, false);
+                    }
+                }
+                CmcePduTypeDl::DConnectAcknowledge => {
+                    let Ok(p) = DConnectAcknowledge::from_bitbuf(&mut bb) else { return };
+                    self.note(format!(
+                        "<- D-CONNECT ACKNOWLEDGE call {} grant {}",
+                        p.call_identifier, p.transmission_grant
+                    ));
+                    self.connected(p.transmission_grant == TransmissionGrant::Granted.into_raw() as u8);
                 }
                 CmcePduTypeDl::DTxGranted => {
                     let Ok(p) = DTxGranted::from_bitbuf(&mut bb) else { return };
@@ -528,19 +709,18 @@ impl Ms {
                         self.txq.retain(|l| l.len() <= 5); // demand answered; keep LLC acks only
                         self.acc = Acc::Idle;
                     }
+                    self.ceased = false;
                     self.floor = p.transmission_grant == 0 || (self.floor && p.transmitting_party_address_ssi == Some(self.issi as u64));
                 }
                 CmcePduTypeDl::DTxCeased => {
                     self.note("<- D-TX CEASED");
-                    self.floor = false;
+                    (self.floor, self.ceased) = (false, false);
                 }
                 CmcePduTypeDl::DRelease => {
-                    self.note("<- D-RELEASE");
-                    self.txq.clear();
-                    self.acc = Acc::Idle;
-                    self.call_id = None;
-                    self.floor = false;
-                    self.chan = None;
+                    let cause = DRelease::from_bitbuf(&mut bb).ok().map(|p| p.disconnect_cause);
+                    self.note(format!("<- D-RELEASE {cause:?}"));
+                    self.release_cause = cause;
+                    self.call_over();
                 }
                 o => self.note(format!("<- CMCE {:?}", o)),
             }
@@ -597,9 +777,11 @@ impl Ms {
             self.attach_sent = true;
             self.attach();
         }
-        if self.floor && matches!(ul, UlUse::Traffic(_)) && self.chan.is_some() {
-            if self.speech_out.is_empty() && self.release_after_speech {
+        let duplex = self.duplex_up();
+        if (self.floor || duplex) && matches!(ul, UlUse::Traffic(_)) && self.chan.is_some() {
+            if self.floor && !self.ceased && self.speech_out.is_empty() && self.release_after_speech {
                 self.release_after_speech = false;
+                self.ceased = true;
                 let u = UTxCeased {
                     call_identifier: self.call_id.unwrap(),
                     facility: None,
@@ -626,7 +808,9 @@ impl Ms {
                 let c = [enc_cp(&blk, LogicalChannel::Stch, sc), enc_tch(&[0; 274], 2, sc)].concat();
                 self.plan
                     .insert(t, UlBurst::Full(TrainingSequence::NormalTrainSeq2, nub(&SEQ_NORM2_AS_ARR, &c)));
-            } else if let Some(s) = self.speech_out.pop_front() {
+            } else if !self.ceased
+                && let Some(s) = self.speech_out.pop_front().or(duplex.then_some([0; 274]))
+            {
                 self.plan.insert(
                     t,
                     UlBurst::Full(TrainingSequence::NormalTrainSeq1, nub(&SEQ_NORM1_AS_ARR, &enc_tch(&s, 1, sc))),

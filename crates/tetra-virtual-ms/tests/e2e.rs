@@ -14,11 +14,12 @@ use tetra_core::tetra_entities::TetraEntity;
 use tetra_core::{Sap, TdmaTime};
 use tetra_entities::phy::components::virtual_dev::UlSlot;
 use tetra_entities::phy::phy_bs::PhyBs;
+use tetra_pdus::cmce::enums::disconnect_cause::DisconnectCause;
 use tetra_pdus::phy::traits::rxtx_dev::{RxSlotBits, RxTxDev, RxTxDevError, TxSlotBits};
-use tetra_saps::control::call_control::CallControl;
+use tetra_saps::control::call_control::{CallControl, NetworkCircuitCall};
 use tetra_saps::sapmsg::{SapMsg, SapMsgInner};
 use tetra_saps::tmd::TmdCircuitDataReq;
-use tetra_virtual_ms::{Ms, Speech};
+use tetra_virtual_ms::{CallState, Ms, Speech};
 
 const GSSI: u32 = 91;
 const ISSI_A: u32 = 1000001;
@@ -169,6 +170,23 @@ fn two_mobiles_talk_to_each_other() {
 }
 
 /// Base station side originates voice to both mobiles, then a mobile's voice reaches the BS network port.
+/// The caller gets the floor whenever it presses PTT: the base station announces the call to the group before it
+/// answers the caller when the two do not fit in one slot.
+#[test]
+fn caller_gets_the_floor_at_every_point_of_the_multiframe() {
+    let mut w = world(0.0, false);
+    w.until("both registered", 3000, |a, b| a.registered && b.registered);
+    for slot in 0..72 {
+        w.until("no call, the next slot", 1500, |a, b| {
+            a.call_id.is_none() && b.call_id.is_none() && a.clock.is_some_and(|t| t.to_int() % 72 == slot)
+        });
+        w.a.lock().unwrap().ptt_press();
+        w.until("A has the floor, B hears of the call", 400, |a, b| a.floor && b.call_id.is_some());
+        w.a.lock().unwrap().ptt_release();
+        w.until("A gave the floor back", 400, |a, _| !a.floor);
+    }
+}
+
 #[test]
 fn base_station_and_mobiles_talk() {
     network_then_reply(N);
@@ -285,6 +303,271 @@ fn vanished_speaker_in_network_call_loses_floor() {
     }
     w.until("A has the floor", 500, |a, _| a.floor);
     w.until("floor reclaimed", 20 * 5 + 5 * 72, |a, _| !a.floor);
+}
+
+// ───────────────────────────── one-to-one calls ─────────────────────────────
+fn state(ms: &Ms) -> Option<CallState> {
+    ms.individual.map(|c| c.state)
+}
+fn is(ms: &Ms, state: CallState) -> bool {
+    ms.individual.is_some_and(|c| c.state == state)
+}
+fn ctl(c: CallControl) -> SapMsg {
+    SapMsg {
+        sap: Sap::Control,
+        src: TetraEntity::Brew,
+        dest: TetraEntity::Cmce,
+        msg: SapMsgInner::CmceCallControl(c),
+    }
+}
+fn registered(brew: bool) -> World {
+    let mut w = world(0.0, brew);
+    // The Brew entity, a sink here, would tell that it is connected.
+    w.t.get_shared_config().state_write().network_connected = brew;
+    w.until("both registered", 3000, |a, b| a.registered && b.registered);
+    w.t.run_stack(Some(200));
+    w.t.dump_sinks();
+    w
+}
+impl World {
+    /// Run until the base station tells its network side something `f` recognises.
+    fn network_told<T>(&mut self, what: &str, f: impl Fn(&CallControl) -> Option<T>) -> T {
+        for _ in 0..1000 {
+            self.t.run_stack(Some(1));
+            for m in self.t.dump_sinks() {
+                if let SapMsgInner::CmceCallControl(c) = &m.msg
+                    && let Some(found) = f(c)
+                {
+                    return found;
+                }
+            }
+        }
+        panic!("the network is not told: {what}\nA: {:?}", self.a.lock().unwrap().log);
+    }
+    /// The network's speech into a channel, at the speed of the air interface.
+    fn network_speaks(&mut self, (carrier_num, ts): (u16, u8), speech: &[Speech]) {
+        for s in speech {
+            let mut data = vec![0u8; 35];
+            s.iter().enumerate().for_each(|(i, b)| data[i / 8] |= b << (7 - i % 8));
+            self.t.submit_message(SapMsg {
+                sap: Sap::TmdSap,
+                src: TetraEntity::Brew,
+                dest: TetraEntity::Umac,
+                msg: SapMsgInner::TmdCircuitDataReq(TmdCircuitDataReq { carrier_num, ts, data }),
+            });
+            self.t.run_stack(Some(4));
+        }
+        self.t.run_stack(Some(60));
+    }
+    fn at_network(&mut self) -> Vec<Speech> {
+        self.t
+            .dump_sinks()
+            .into_iter()
+            .filter_map(|m| match m.msg {
+                SapMsgInner::TmdCircuitDataInd(p) => p.data.try_into().ok(),
+                _ => None,
+            })
+            .collect()
+    }
+}
+fn say(ms: &Mutex<Ms>, speech: &[Speech]) {
+    let mut ms = ms.lock().unwrap();
+    ms.speech_out = speech.to_vec().into();
+    ms.ptt_press();
+    ms.ptt_release();
+}
+fn network_call(source_issi: u32, destination: u32, duplex: bool) -> NetworkCircuitCall {
+    NetworkCircuitCall {
+        source_issi,
+        destination,
+        number: String::new(),
+        priority: 0,
+        service: 0,
+        mode: 0,
+        duplex: duplex as u8,
+        method: 1,
+        communication: 0,
+        grant: 0,
+        permission: 0,
+        timeout: 0,
+        ownership: 0,
+        queued: 0,
+    }
+}
+fn media_ready(c: &CallControl) -> Option<(u16, u8)> {
+    match c {
+        CallControl::NetworkCircuitMediaReady { carrier_num, ts, .. } => Some((*carrier_num, *ts)),
+        _ => None,
+    }
+}
+
+#[test]
+fn mobile_calls_mobile() {
+    let mut w = registered(false);
+    w.a.lock().unwrap().dial(ISSI_B, false);
+    w.until("B rings", 1000, |a, b| {
+        is(a, CallState::RingingThere) && is(b, CallState::RingingHere)
+    });
+    assert_eq!(w.b.lock().unwrap().individual.unwrap().peer, ISSI_A);
+    w.b.lock().unwrap().answer();
+    w.until("connected", 1000, |a, b| is(a, CallState::Connected) && is(b, CallState::Connected));
+    w.until("nobody has the floor", 500, |a, b| !a.floor && !b.floor);
+    let (sa, sb) = (speech(11, 50), speech(12, 50));
+    say(&w.a, &sa);
+    w.until("A finished talking", 1500, |a, _| a.speech_out.is_empty() && !a.floor);
+    w.t.run_stack(Some(60));
+    say(&w.b, &sb);
+    w.until("B finished talking", 1500, |_, b| b.speech_out.is_empty() && !b.floor);
+    w.t.run_stack(Some(60));
+    let at_b = delivered(&sa, &w.b.lock().unwrap().heard);
+    let at_a = delivered(&sb, &w.a.lock().unwrap().heard);
+    w.b.lock().unwrap().hangup();
+    w.until("call released", 1500, |a, b| state(a).is_none() && state(b).is_none());
+    println!("RESULT A->B {at_b}/50, B->A {at_a}/50");
+    assert!(at_b >= 48 && at_a >= 48, "A->B {at_b} B->A {at_a}");
+    // Neither is stuck: the group works again.
+    say(&w.a, &sa);
+    w.until("group call after the one-to-one call", 1500, |_, b| b.heard.len() >= 80);
+}
+
+#[test]
+fn mobile_calls_network() {
+    let mut w = registered(true);
+    w.a.lock().unwrap().dial(2001, false);
+    let brew_uuid = w.network_told("set-up", |c| match c {
+        CallControl::NetworkCircuitSetupRequest { brew_uuid, call } => {
+            assert_eq!((call.source_issi, call.destination, call.duplex), (ISSI_A, 2001, 0));
+            Some(*brew_uuid)
+        }
+        _ => None,
+    });
+    w.t.submit_message(ctl(CallControl::NetworkCircuitAlert { brew_uuid }));
+    w.until("ringing there", 500, |a, _| is(a, CallState::RingingThere));
+    w.t.submit_message(ctl(CallControl::NetworkCircuitConnectRequest {
+        brew_uuid,
+        call: network_call(ISSI_A, 2001, false),
+    }));
+    let channel = w.network_told("media", media_ready);
+    w.until("connected", 500, |a, _| is(a, CallState::Connected));
+    // PTT is not pressed: the floor that comes with the connection is given back.
+    w.network_told("floor given back", |c| {
+        matches!(c, CallControl::NetworkCircuitSimplexIdle { .. }).then_some(())
+    });
+    let sa = speech(13, 50);
+    say(&w.a, &sa);
+    w.until("A finished talking", 1500, |a, _| a.speech_out.is_empty() && !a.floor);
+    let up = delivered(&sa, &w.at_network());
+    w.t.submit_message(ctl(CallControl::NetworkCircuitSimplexGranted {
+        brew_uuid,
+        grant: 0,
+        permission: 0,
+    }));
+    w.t.run_stack(Some(40));
+    let sn = speech(14, 50);
+    w.network_speaks(channel, &sn);
+    let down = delivered(&sn, &w.a.lock().unwrap().heard);
+    w.t.submit_message(ctl(CallControl::NetworkCircuitRelease { brew_uuid, cause: 1 }));
+    w.until("released", 500, |a, _| state(a).is_none());
+    assert_eq!(w.a.lock().unwrap().release_cause, Some(DisconnectCause::UserRequestedDisconnection));
+    println!("RESULT A->network {up}/50, network->A {down}/50");
+    assert!(up >= 48 && down >= 45, "A->network {up} network->A {down}");
+}
+
+#[test]
+fn network_calls_mobile() {
+    let mut w = registered(true);
+    let brew_uuid = uuid::Uuid::new_v4();
+    w.t.submit_message(ctl(CallControl::NetworkCircuitSetupRequest {
+        brew_uuid,
+        call: network_call(2001, ISSI_B, false),
+    }));
+    w.until("B rings", 1000, |_, b| is(b, CallState::RingingHere));
+    assert!(w.a.lock().unwrap().individual.is_none());
+    w.network_told("alerting", |c| matches!(c, CallControl::NetworkCircuitAlert { .. }).then_some(()));
+    w.b.lock().unwrap().answer();
+    w.network_told("answer", |c| {
+        matches!(c, CallControl::NetworkCircuitConnectRequest { .. }).then_some(())
+    });
+    w.t.submit_message(ctl(CallControl::NetworkCircuitConnectConfirm {
+        brew_uuid,
+        grant: 0, // the caller talks first
+        permission: 0,
+    }));
+    let channel = w.network_told("media", media_ready);
+    w.until("connected", 500, |_, b| is(b, CallState::Connected) && b.chan.is_some());
+    assert!(!w.b.lock().unwrap().floor);
+    let sn = speech(15, 50);
+    w.network_speaks(channel, &sn);
+    let down = delivered(&sn, &w.b.lock().unwrap().heard);
+    w.t.submit_message(ctl(CallControl::NetworkCircuitSimplexIdle {
+        brew_uuid,
+        grant: 1,
+        permission: 0,
+    }));
+    w.t.run_stack(Some(40));
+    let sb = speech(16, 50);
+    say(&w.b, &sb);
+    w.until("B finished talking", 1500, |_, b| b.speech_out.is_empty() && !b.floor);
+    let up = delivered(&sb, &w.at_network());
+    w.b.lock().unwrap().hangup();
+    w.network_told("release", |c| matches!(c, CallControl::NetworkCircuitRelease { .. }).then_some(()));
+    w.until("released", 500, |_, b| state(b).is_none());
+    println!("RESULT network->B {down}/50, B->network {up}/50");
+    assert!(up >= 48 && down >= 45, "B->network {up} network->B {down}");
+}
+
+#[test]
+fn duplex_call_carries_both_voices_at_once() {
+    let mut w = registered(true);
+    w.a.lock().unwrap().dial(2001, true);
+    let brew_uuid = w.network_told("set-up", |c| match c {
+        CallControl::NetworkCircuitSetupRequest { brew_uuid, call } if call.duplex == 1 => Some(*brew_uuid),
+        _ => None,
+    });
+    w.t.submit_message(ctl(CallControl::NetworkCircuitConnectRequest {
+        brew_uuid,
+        call: network_call(ISSI_A, 2001, true),
+    }));
+    let channel = w.network_told("media", media_ready);
+    w.until("connected", 500, |a, _| is(a, CallState::Connected) && a.chan.is_some());
+    let (sa, sn) = (speech(17, 50), speech(18, 50));
+    w.a.lock().unwrap().speech_out = sa.clone().into();
+    w.network_speaks(channel, &sn);
+    let (up, down) = (delivered(&sa, &w.at_network()), delivered(&sn, &w.a.lock().unwrap().heard));
+    // Silence is transmitted too: the base station does not take the mobile for gone.
+    w.t.run_stack(Some(2000));
+    assert!(is(&w.a.lock().unwrap(), CallState::Connected));
+    println!("RESULT duplex A->network {up}/50, network->A {down}/50");
+    assert!(up >= 48 && down >= 45, "A->network {up} network->A {down}");
+}
+
+#[test]
+fn refused_and_unanswered_calls() {
+    let mut w = registered(true);
+    let brew_uuid = uuid::Uuid::new_v4();
+    w.t.submit_message(ctl(CallControl::NetworkCircuitSetupRequest {
+        brew_uuid,
+        call: network_call(2001, ISSI_B, false),
+    }));
+    w.until("B rings", 1000, |_, b| is(b, CallState::RingingHere));
+    w.b.lock().unwrap().hangup();
+    let cause = w.network_told("refusal", |c| match c {
+        CallControl::NetworkCircuitRelease { cause, .. } | CallControl::NetworkCircuitSetupReject { cause, .. } => Some(*cause),
+        _ => None,
+    });
+    assert_eq!(cause as u64, DisconnectCause::CallRejectedByTheCalledParty.into_raw());
+    w.until("B is free", 500, |_, b| state(b).is_none());
+
+    w.a.lock().unwrap().dial(2001, false);
+    let brew_uuid = w.network_told("set-up", |c| match c {
+        CallControl::NetworkCircuitSetupRequest { brew_uuid, .. } => Some(*brew_uuid),
+        _ => None,
+    });
+    w.t.submit_message(ctl(CallControl::NetworkCircuitAlert { brew_uuid }));
+    w.t.run_stack(Some(100));
+    w.t.submit_message(ctl(CallControl::NetworkCircuitSetupReject { brew_uuid, cause: 2 }));
+    w.until("A is told", 500, |a, _| state(a).is_none());
+    assert_eq!(w.a.lock().unwrap().release_cause, Some(DisconnectCause::CalledPartyBusy));
 }
 
 /// Negative control: with a destroyed channel nothing may get through, so success above is really the air path.

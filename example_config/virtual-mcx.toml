@@ -1,0 +1,33 @@
+# virtual.toml connected to an openMCX interworking function (IWF), for calls between TETRA terminals and MCX clients.
+# See docs/tutorial-tetra-to-android.md of the repository this directory is in.
+config_version = "0.6"
+stack_mode = "Bs"
+
+[phy_io]
+backend = "Virtual"
+# No authentication: anyone who can reach this port can transmit. Keep it on loopback.
+virtual_bind = "127.0.0.1:4700"
+
+[net_info]
+mcc = 204
+mnc = 1337
+
+[cell_info]
+freq_band = 4
+main_carrier = 1521
+duplex_spacing = 4
+freq_offset = 0
+reverse_operation = false
+location_area = 2
+colour_code = 1
+system_wide_services = true
+voice_service = true
+
+# The IWF with "swmi": {"protocol": "brew"}. The login is the IWF's swmi.username and swmi.password.
+[brew]
+host = "127.0.0.1"
+port = 15000
+tls = false
+username = 1
+password = "CHANGE-ME"
+reconnect_delay_secs = 1

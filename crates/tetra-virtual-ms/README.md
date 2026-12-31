@@ -1,6 +1,6 @@
 # Virtual TETRA mobiles
 
-Software mobiles that register on FlowStation, make group calls and exchange speech with each other,
+Software mobiles that register on FlowStation, make group and one-to-one calls and exchange speech with each other,
 without RF hardware. They connect at burst-bit level, so everything from the BS slotter upwards runs
 unmodified; modulation, RF and the SDR driver are not exercised.
 
@@ -19,7 +19,7 @@ target/debug/virtual-ms --issi 1000001                      # terminal 2
 target/debug/virtual-ms --issi 1000002                      # terminal 3
 ```
 
-Enter presses and releases PTT, `h` hangs up, `q` quits. On one computer, use headphones, or pass
+Enter presses and releases PTT, `c ISSI` calls one mobile (`d ISSI`: duplex), `a` answers, `h` hangs up or refuses, `q` quits. On one computer, use headphones, or pass
 `--file speech.wav` to talk from a file, `--record out.wav` to save what is heard, and `--mute`.
 
 ## Test
@@ -29,6 +29,6 @@ collisions, bit errors and calls from the network side. No codec is needed.
 
 ## Limits
 
-- Group calls only: no individual calls, SDS, encryption, energy economy or second carrier.
+- No SDS, encryption, energy economy or second carrier.
 - The UDP port has no authentication. Keep `virtual_bind` on loopback.
 - Uplink bursts must reach the BS within about 40 ms of the downlink slot; late ones are dropped.

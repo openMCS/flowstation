@@ -10,8 +10,11 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use tetra_entities::phy::components::virtual_dev::{decode_downlink, encode_uplink};
-use tetra_virtual_ms::Ms;
 use tetra_virtual_ms::codec::{Codec, PCM_BLOCK};
+use tetra_virtual_ms::{CallState, Individual, Ms};
+
+const KEYS: &str = "Keys, each followed by Enter: nothing = press/release PTT, c ISSI = call one subscriber (PTT to talk), \
+d ISSI = the same in duplex (like a telephone), a = answer, h = hang up or refuse, q = quit";
 
 type Pcm = [i16; PCM_BLOCK];
 const KEEPALIVE: Duration = Duration::from_secs(1);
@@ -19,7 +22,7 @@ const KEEPALIVE: Duration = Duration::from_secs(1);
 const LINK_LOST: Duration = Duration::from_secs(3);
 
 #[derive(Parser, Debug)]
-#[command(about = "Virtual TETRA mobile. Enter = press/release PTT, h = hang up, q = quit.")]
+#[command(about = "Virtual TETRA mobile.", after_help = KEYS)]
 struct Args {
     /// Base station's virtual_bind address
     #[arg(long, default_value = "127.0.0.1:4700")]
@@ -39,7 +42,17 @@ struct Args {
     /// Do not play received speech (aplay)
     #[arg(long)]
     mute: bool,
-    /// Scripted use: press PTT this many seconds after registering (needs --file)
+    /// Scripted use: call this ISSI after registering
+    #[arg(long, value_name = "ISSI")]
+    call: Option<u32>,
+    /// With --call: a duplex call
+    #[arg(long, requires = "call")]
+    duplex: bool,
+    /// Answer calls at once
+    #[arg(long)]
+    answer: bool,
+    /// Scripted use: press PTT this many seconds after registering, or with --call or --answer after
+    /// the call is connected (needs --file)
     #[arg(long, requires = "file")]
     ptt_after: Option<f64>,
     /// Scripted use: quit after this many seconds
@@ -143,6 +156,25 @@ impl Wav {
     }
 }
 
+/// What the user needs to know when a one-to-one call changes.
+fn announce(before: Option<Individual>, ms: &Ms) {
+    let (was, is) = (before.map(|c| c.state), ms.individual.map(|c| c.state));
+    if was == is {
+        return;
+    }
+    match ms.individual {
+        Some(c) if c.state == CallState::RingingHere => {
+            let kind = if c.duplex { "duplex" } else { "simplex" };
+            println!("*** {} is calling ({kind}): a = answer, h = refuse", c.peer);
+        }
+        Some(c) if c.state == CallState::RingingThere => println!("*** ringing at {}", c.peer),
+        Some(c) if c.state == CallState::Connected && c.duplex => println!("*** connected to {}, talk", c.peer),
+        Some(c) if c.state == CallState::Connected => println!("*** connected to {}, Enter = PTT", c.peer),
+        Some(_) => {}
+        None => println!("*** call ended ({:?})", ms.release_cause),
+    }
+}
+
 fn main() -> io::Result<()> {
     let args = Args::parse();
     let mut codec = Codec::new().ok_or_else(|| io::Error::other("TETRA codec failed to initialise"))?;
@@ -174,13 +206,17 @@ fn main() -> io::Result<()> {
     let mut auto_ptt = args.ptt_after;
     let mut talking = false;
     let mut buf = [0u8; 256];
-    println!("Waiting for {} (Enter = PTT, h = hang up, q = quit)", args.server);
+    let mut call = args.call;
+    let scripted_call = args.call.is_some() || args.answer;
+    let mut connected_at: Option<Instant> = None;
+    println!("Waiting for {}. {KEYS}", args.server);
 
     loop {
         if Instant::now() >= next_hello {
             let _ = socket.send(&encode_uplink(None));
             next_hello = Instant::now() + KEEPALIVE;
         }
+        let before = ms.individual;
         // Refused/timeout just means nothing arrived
         if let Ok(n) = socket.recv(&mut buf)
             && let Some((seq, bits)) = decode_downlink(&buf[..n])
@@ -190,6 +226,7 @@ fn main() -> io::Result<()> {
             if gap > 1000 {
                 println!("Base station restarted");
                 (ms, registered_at, talking) = (new_ms(), None, false);
+                call = args.call;
             } else {
                 (0..gap).for_each(|_| ms.missed_slot());
             }
@@ -201,6 +238,7 @@ fn main() -> io::Result<()> {
         } else if last_seq.is_some() && last_rx.elapsed() > LINK_LOST {
             println!("Lost the base station, searching...");
             (ms, last_seq, registered_at, talking) = (new_ms(), None, None, false);
+            call = args.call;
         }
 
         for s in std::mem::take(&mut ms.heard) {
@@ -216,17 +254,40 @@ fn main() -> io::Result<()> {
             registered_at = Some(Instant::now());
             println!("Registered. Ready.");
         }
+        announce(before, &ms);
+        let up = ms.individual.filter(|c| c.state == CallState::Connected);
+        match (up, connected_at) {
+            (Some(c), None) => {
+                connected_at = Some(Instant::now());
+                talking = c.duplex && mic.is_some(); // nobody presses PTT in a duplex call
+            }
+            (None, Some(_)) => (connected_at, talking) = (None, false),
+            _ => {}
+        }
+        if args.answer {
+            ms.answer();
+        }
+        if registered_at.is_some()
+            && let Some(issi) = call.take()
+        {
+            ms.dial(issi, args.duplex);
+        }
 
         let mut toggle = false;
         while let Ok(k) = keys.try_recv() {
-            match k.trim() {
-                "q" => return Ok(()),
-                "h" if ms.call_id.is_some() => ms.hangup(),
-                "" => toggle = true,
-                _ => println!("Enter = PTT, h = hang up, q = quit"),
+            let mut words = k.split_whitespace();
+            match (words.next(), words.next().map(str::parse::<u32>)) {
+                (None, _) => toggle = true,
+                (Some("q"), None) => return Ok(()),
+                (Some("h"), None) => ms.hangup(),
+                (Some("a"), None) => ms.answer(),
+                (Some("c"), Some(Ok(_))) | (Some("d"), Some(Ok(_))) if registered_at.is_none() => println!("Not registered yet"),
+                (Some("c"), Some(Ok(issi))) => ms.dial(issi, false),
+                (Some("d"), Some(Ok(issi))) => ms.dial(issi, true),
+                _ => println!("{KEYS}"),
             }
         }
-        if let (Some(t), Some(at)) = (auto_ptt, registered_at)
+        if let (Some(t), Some(at)) = (auto_ptt, if scripted_call { connected_at } else { registered_at })
             && at.elapsed().as_secs_f64() >= t
         {
             auto_ptt = None;
@@ -234,6 +295,8 @@ fn main() -> io::Result<()> {
         }
         if toggle && registered_at.is_none() {
             println!("Not registered yet");
+        } else if toggle && mic.is_some() && up.is_some_and(|c| c.duplex) {
+            println!("Duplex call: just talk");
         } else if toggle && talking {
             talking = false;
             ms.ptt_release();
