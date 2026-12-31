@@ -128,6 +128,10 @@ pub enum CallState {
     Connected,
 }
 
+/// How long to wait for the answer to the registration before sending it again, in slots: 10 s. (T351 of EN 300 392-2
+/// is 30 s; half a message lost on the air would keep the user waiting that long.)
+const ATTACH_RETRY_SLOTS: i32 = 10_000 * 72 / 1020;
+
 /// A one-to-one call (EN 300 392-2 clause 14.5.1).
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub struct Individual {
@@ -148,7 +152,7 @@ pub struct Ms {
     sc: Option<u32>,
     pub chan: Option<u8>, // assigned traffic timeslot
     pub registered: bool,
-    attach_sent: bool,
+    attach_due: Option<i32>,
     pub call_id: Option<u16>,
     /// The one-to-one call, if the call is one.
     pub individual: Option<Individual>,
@@ -182,7 +186,7 @@ impl Ms {
             sc: None,
             chan: None,
             registered: false,
-            attach_sent: false,
+            attach_due: None,
             call_id: None,
             individual: None,
             release_cause: None,
@@ -772,9 +776,9 @@ impl Ms {
     }
     fn plan_ul(&mut self, now: TdmaTime, ul: UlUse, sc: u32) {
         let t = now.to_int();
-        // Attach once camped
-        if !self.attach_sent {
-            self.attach_sent = true;
+        // Attach once camped, and again if the network has not answered
+        if self.attach_due.is_none_or(|due| t > due) && !self.registered {
+            self.attach_due = Some(t + ATTACH_RETRY_SLOTS);
             self.attach();
         }
         let duplex = self.duplex_up();

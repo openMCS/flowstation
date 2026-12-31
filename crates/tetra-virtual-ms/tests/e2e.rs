@@ -35,6 +35,7 @@ struct Air {
     in_flight: std::collections::VecDeque<UlSlot>,
     rx: UlSlot,
     collisions: Arc<Mutex<usize>>,
+    lose: Arc<Mutex<Option<usize>>>,
 }
 impl RxTxDev for Air {
     fn rxtx_timeslot(&mut self, tx: &[TxSlotBits]) -> Result<Vec<Option<RxSlotBits<'_>>>, RxTxDevError> {
@@ -45,7 +46,15 @@ impl RxTxDev for Air {
             bits.iter_mut().for_each(|b| *b ^= self.rng.random_bool(self.ber) as u8);
             let mut ms = ms.lock().unwrap();
             ms.on_downlink(&bits);
-            sent.extend(ms.take_uplink().map(|(_, b)| b));
+            let Some((_, burst)) = ms.take_uplink() else { continue };
+            let mut lose = self.lose.lock().unwrap();
+            let lost = ms.issi == ISSI_A && *lose == Some(0);
+            if ms.issi == ISSI_A {
+                *lose = lose.and_then(|n| n.checked_sub(1));
+            }
+            if !lost {
+                sent.push(burst);
+            }
         }
         let (mut ul, collided) = UlSlot::combine(sent);
         *self.collisions.lock().unwrap() += collided as usize;
@@ -68,6 +77,8 @@ struct World {
     a: Arc<Mutex<Ms>>,
     b: Arc<Mutex<Ms>>,
     collisions: Arc<Mutex<usize>>,
+    /// Lose A's uplink burst after this many more.
+    lose: Arc<Mutex<Option<usize>>>,
 }
 fn world(ber: f64, brew: bool) -> World {
     let mut cfg = ComponentTest::get_default_test_config(StackMode::Bs);
@@ -90,6 +101,7 @@ fn world(ber: f64, brew: bool) -> World {
     let a = Arc::new(Mutex::new(Ms::new("A", ISSI_A, GSSI)));
     let b = Arc::new(Mutex::new(Ms::new("B", ISSI_B, GSSI)));
     let collisions = Arc::new(Mutex::new(0));
+    let lose = Arc::new(Mutex::new(None));
     let air = Air {
         ms: vec![a.clone(), b.clone()],
         ber,
@@ -97,11 +109,12 @@ fn world(ber: f64, brew: bool) -> World {
         in_flight: Default::default(),
         rx: UlSlot::default(),
         collisions: collisions.clone(),
+        lose: lose.clone(),
     };
     t.register_entity(PhyBs::new(t.get_shared_config(), air));
     use TetraEntity::*;
     t.populate_entities(vec![Lmac, Umac, Llc, Mle, Mm, Sndcp, Cmce], if brew { vec![Brew] } else { vec![] });
-    World { t, a, b, collisions }
+    World { t, a, b, collisions, lose }
 }
 impl World {
     fn until(&mut self, what: &str, max: usize, f: impl Fn(&Ms, &Ms) -> bool) {
@@ -170,6 +183,21 @@ fn two_mobiles_talk_to_each_other() {
 }
 
 /// Base station side originates voice to both mobiles, then a mobile's voice reaches the BS network port.
+/// Each of the first uplink bursts lost in turn. The first half of a registration is acknowledged and repeated by random
+/// access; nothing acknowledges the second half, so the whole registration is sent again.
+#[test]
+fn lost_registration_is_repeated() {
+    let mut sent_again = 0;
+    for burst in 0..4 {
+        let mut w = world(0.0, false);
+        *w.lose.lock().unwrap() = Some(burst);
+        w.until("both registered", 3000, |a, b| a.registered && b.registered);
+        let a = w.a.lock().unwrap();
+        sent_again += (a.log.iter().filter(|l| l.starts_with("-> U-LOCATION UPDATE")).count() > 1) as usize;
+    }
+    assert!(sent_again > 0, "no registration was lost");
+}
+
 /// The caller gets the floor whenever it presses PTT: the base station announces the call to the group before it
 /// answers the caller when the two do not fit in one slot.
 #[test]
